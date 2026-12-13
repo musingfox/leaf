@@ -53,6 +53,7 @@ use crate::prkeys::{PrAction, PrListAction};
 use crate::prmedia::{self, Gallery, Shown};
 use crate::prstatus;
 use crate::render::{self, DIM, Figure};
+use crate::textbox::TextBox;
 use crate::usage;
 use crate::video::PlayFailed;
 
@@ -358,7 +359,7 @@ struct List {
     me: Option<String>,
     /// Where each tab's and switch's label was drawn, for clicks.
     tab_hits: Vec<(Rect, ListHit)>,
-    typed: String,
+    typed: TextBox,
     selected: usize,
     /// The selected pull request and when it was picked, to fetch it once it rests there.
     resting: Option<(PrRef, Instant)>,
@@ -398,7 +399,7 @@ impl List {
 
     /// The shown tab's rows that match the filter.
     fn entries(&self) -> Vec<Entry> {
-        let filter = self.typed.to_lowercase();
+        let filter = self.typed.text().to_lowercase();
         self.all(self.kind)
             .into_iter()
             .filter(|e| {
@@ -1037,7 +1038,8 @@ pub fn run(
         previous(info);
     }));
     let mut terminal = ratatui::init();
-    let setup = execute!(io::stdout(), EnableMouseCapture, SetTitle("leaf pr"));
+    let setup = execute!(io::stdout(), EnableMouseCapture, SetTitle("leaf pr"))
+        .and_then(|()| crate::keyboard::enhance());
     // Asked once the terminal is raw, as the reader does.
     let gallery = Gallery::detect();
     let (tx, rx) = mpsc::channel();
@@ -1072,6 +1074,7 @@ pub fn run(
         send_status(&prstatus::clearing());
     }
     let _ = app.gallery.clear();
+    crate::keyboard::restore();
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     result
@@ -1131,7 +1134,7 @@ impl App {
             slots,
             me,
             tab_hits: Vec::new(),
-            typed: String::new(),
+            typed: TextBox::default(),
             selected: 0,
             resting: None,
             hits: Vec::new(),
@@ -1564,6 +1567,7 @@ impl App {
         options.tabs = true;
         self.gallery.stop();
         self.gallery.clear()?;
+        crate::keyboard::restore();
         let _ = execute!(io::stdout(), DisableMouseCapture);
         ratatui::restore();
         // Nothing reads the pull request again while the diff is open, so a
@@ -1576,6 +1580,7 @@ impl App {
         terminal.clear()?;
         self.gallery.reset();
         execute!(io::stdout(), EnableMouseCapture, SetTitle("leaf pr"))?;
+        crate::keyboard::enhance()?;
         if let Some(page) = &mut self.page {
             match &result {
                 Ok(Leave::Summary) => page.show(Tab::Summary),
@@ -2085,6 +2090,10 @@ impl App {
             } => {
                 let alt = key.modifiers.contains(KeyModifiers::ALT);
                 *refused = None;
+                if let Some(to) = crate::textbox::jump(text, *cursor, &key) {
+                    *cursor = to;
+                    return Ok(true);
+                }
                 match key.code {
                     KeyCode::Esc => page.mode = Mode::Normal,
                     KeyCode::Enter if alt || key.modifiers.contains(KeyModifiers::SHIFT) => {
@@ -2104,6 +2113,10 @@ impl App {
                     }
                     KeyCode::Left => *cursor = cursor.saturating_sub(1),
                     KeyCode::Right => *cursor = (*cursor + 1).min(text.len()),
+                    KeyCode::Up => *cursor = crate::textbox::above(text, *cursor),
+                    KeyCode::Down => *cursor = crate::textbox::below(text, *cursor),
+                    KeyCode::Home => *cursor = crate::textbox::line_start(text, *cursor),
+                    KeyCode::End => *cursor = crate::textbox::line_end(text, *cursor),
                     KeyCode::Char('u') if ctrl => {
                         text.drain(..*cursor);
                         *cursor = 0;
@@ -2740,10 +2753,12 @@ fn draw_list(
             Span::styled("Filter by title, repository, number or author", dim),
         ]
     } else {
+        let (before, after) = list.typed.shown(w.saturating_sub(5));
         vec![
             Span::styled("/  ", dim),
-            Span::raw(list.typed.clone()),
+            Span::raw(before),
             Span::styled("▏", bold),
+            Span::raw(after),
         ]
     };
     let used: usize = field.iter().chain(&aside).map(|s| s.content.width()).sum();
@@ -2780,7 +2795,7 @@ fn draw_list(
                 format!("No {state} {what} in this repository.")
             }
         } else {
-            format!("Nothing matches “{}”.", list.typed)
+            format!("Nothing matches “{}”.", list.typed.text())
         };
         if let (true, Some(ink)) = (list.loading(), ink) {
             let field = Rect::new(area.x, top + 2, area.width, room.saturating_sub(2) as u16);
@@ -3594,7 +3609,13 @@ fn footer(f: &mut Frame, page: &Page, area: Rect, x: u16, width: u16, keys: &Key
             // Why enter didn't send, until the next key; else the keys.
             let hint = match refused {
                 Some(why) => Span::styled(format!("   {why}"), Style::default().fg(RED)),
-                None => Span::styled("   enter send · alt+enter new line · esc cancel", dim),
+                None => Span::styled(
+                    format!(
+                        "   enter send · {} new line · esc cancel",
+                        crate::keyboard::newline()
+                    ),
+                    dim,
+                ),
             };
             let mut lines = vec![
                 Line::default(),
@@ -5379,6 +5400,36 @@ mod tests {
     }
 
     #[test]
+    fn the_comment_box_moves_by_line_with_the_arrows_home_and_end() {
+        let mut app = app_with_page(detail(State::Open));
+        app.page.as_mut().unwrap().mode = Mode::Compose {
+            text: "abcd\nef".chars().collect(),
+            cursor: 7,
+            reply: None,
+            refused: None,
+        };
+        let backend = ratatui::backend::CrosstermBackend::new(io::stdout());
+        let options = ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 90, 30)),
+        };
+        let mut terminal = ratatui::Terminal::with_options(backend, options).unwrap();
+        let mut press = |code| {
+            app.page_key(KeyEvent::from(code), &mut terminal).unwrap();
+        };
+        press(KeyCode::Up);
+        press(KeyCode::Char('X'));
+        press(KeyCode::Home);
+        press(KeyCode::Char('Y'));
+        press(KeyCode::End);
+        press(KeyCode::Down);
+        press(KeyCode::Char('Z'));
+        let Mode::Compose { text, .. } = &app.page.as_ref().unwrap().mode else {
+            panic!("expected the composer");
+        };
+        assert_eq!(text.iter().collect::<String>(), "YabXcd\nefZ");
+    }
+
+    #[test]
     fn composing_or_filtering_keeps_printable_layout_keys() {
         let mut app = app_with_page(detail(State::Open));
         app.keys = toml::from_str::<crate::config::Config>(
@@ -5415,7 +5466,7 @@ mod tests {
                 .unwrap()
         );
         let list = app.list.unwrap();
-        assert_eq!(list.typed, "?");
+        assert_eq!(list.typed.text(), "?");
         assert_eq!(list.scope, Scope::All);
     }
 
@@ -6144,7 +6195,7 @@ mod tests {
             slots,
             me: Some("me".into()),
             tab_hits: Vec::new(),
-            typed: String::new(),
+            typed: TextBox::default(),
             selected: 0,
             resting: None,
             hits: Vec::new(),
